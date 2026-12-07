@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 import json
-from html import escape
 import re
 import sys
 import os
 from datetime import date, datetime, timezone, timedelta
-from urllib.parse import urljoin, quote
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -31,29 +30,25 @@ def lesson_for_date(today: date) -> tuple[int, int, date]:
     raise ValueError(f"No verified Come, Follow Me manual configured for {monday}")
 
 
-def fallback_image(year: int, title: str) -> str:
-    """Labelled non-lesson-specific graphic when the original image is blocked."""
-    safe = escape(title)
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675">'
-           f'<rect width="1200" height="675" fill="#164e63"/>'
-           f'<rect x="56" y="56" width="1088" height="563" rx="24" '
-           f'fill="#0c3849" stroke="#d5b982" stroke-width="3"/>'
-           f'<text x="600" y="245" text-anchor="middle" fill="#e9d5a9" '
-           f'font-size="46" font-family="Arial,sans-serif">COME, FOLLOW ME</text>'
-           f'<text x="600" y="345" text-anchor="middle" fill="white" '
-           f'font-size="28" font-family="Arial,sans-serif">{year} Study Guide</text>'
-           f'<text x="600" y="435" text-anchor="middle" fill="white" '
-           f'font-size="22" font-family="Arial,sans-serif">Open this week’s lesson</text>'
-           f'</svg>')
-    return "data:image/svg+xml;charset=utf-8," + quote(svg)
-
-
 def fallback_week(year: int, week: int, monday: date, source_url: str) -> dict:
     with open(FALLBACK_JSON, encoding="utf-8") as f:
         entries = json.load(f)
     lesson = entries.get(str(year), {}).get(str(week))
     if lesson is None:
         raise RuntimeError(f"No verified fallback lesson for {year} week {week}")
+    image_url = lesson.get("image_url", "")
+    if not image_url:
+        try:
+            with open(OUT_JSON, encoding="utf-8") as f:
+                previous = json.load(f)
+            if previous.get("source_url") == source_url:
+                candidate = previous.get("image_url", "")
+                if candidate.startswith("https://"):
+                    image_url = candidate
+        except (OSError, ValueError):
+            pass
+    if not image_url:
+        raise RuntimeError(f"Original artwork unavailable for {year} week {week}; supply the official image URL in {FALLBACK_JSON}")
     sunday = monday + timedelta(days=6)
     if monday.month == sunday.month:
         span = f"{monday.strftime('%B')} {monday.day}–{sunday.day}"
@@ -63,7 +58,7 @@ def fallback_week(year: int, week: int, monday: date, source_url: str) -> dict:
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "week_number": week,
         "source_url": source_url,
-        "image_url": fallback_image(year, lesson["title"]),
+        "image_url": image_url,
         "small_heading": f'{span}: “{lesson["title"]}”',
         "big_heading": lesson["scriptures"],
     }
@@ -172,71 +167,21 @@ def _pick_from_picture_tag(picture_tag) -> str:
 
 
 def pick_top_image(soup: BeautifulSoup) -> str:
-    """
-    Find the image that is highest up on the page (DOM order),
-    but skip "junk" images (icons/logos/svgs/etc.).
-    Prefer images within main/article first.
-
-    This is much more reliable than fixed IDs since the site changes.
-    """
-    # Prefer searching within main/article content first
-    containers = soup.select("main, article")
-    search_roots = containers if containers else [soup]
-
-    seen = set()
-
-    # Scan DOM order: picture first, then figure img, then any img
-    selectors = ["picture", "figure img", "img"]
-
-    for root in search_roots:
-        for sel in selectors:
-            for el in root.select(sel):
-                if el.name == "picture":
-                    url = _pick_from_picture_tag(el)
-                elif el.name == "img":
-                    url = pick_best_image_from_tag(el)
-                else:
-                    # In case BeautifulSoup returns other tags unexpectedly
-                    url = ""
-
-                url = (url or "").strip()
-                if not url:
-                    continue
-
-                url = absolute_url(url)
-                if not url or url in seen:
-                    continue
-                seen.add(url)
-
-                if _looks_like_bad_image(url):
-                    continue
-
-                return url
-
-    # If nothing found in main/article, try whole document (as last resort)
-    for sel in selectors:
-        for el in soup.select(sel):
-            if el.name == "picture":
-                url = _pick_from_picture_tag(el)
-            elif el.name == "img":
-                url = pick_best_image_from_tag(el)
-            else:
-                url = ""
-
-            url = (url or "").strip()
-            if not url:
-                continue
-
-            url = absolute_url(url)
-            if not url or url in seen:
-                continue
-            seen.add(url)
-
-            if _looks_like_bad_image(url):
-                continue
-
+    """Find the first meaningful image in lesson content, in actual DOM order."""
+    heading = soup.select_one("p.title-number")
+    root = heading.find_parent("article") if heading else None
+    if root is None:
+        root = soup.select_one("article") or soup.select_one("main")
+    if root is None:
+        return ""
+    for el in root.select("picture, img"):
+        if el.name == "img" and el.find_parent("picture"):
+            continue
+        url = _pick_from_picture_tag(el) if el.name == "picture" else pick_best_image_from_tag(el)
+        if _looks_like_bad_image(url):
+            continue
+        if "/imgs/" in url:
             return url
-
     return ""
 
 
@@ -267,8 +212,8 @@ def scrape_week(year: int, week: int) -> dict:
 
     # Updated: choose the highest-up meaningful image on the page
     image_url = pick_top_image(soup)
-    if not small_heading or not big_heading:
-        raise ValueError(f"Lesson headings missing from {url}; page markup may have changed")
+    if not small_heading or not big_heading or not image_url:
+        raise ValueError(f"Lesson headings or artwork missing from {url}; page markup may have changed")
 
     return {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -291,7 +236,7 @@ def main():
         payload = scrape_week(year, week)
         print(f"Live lesson fetched successfully: {year} week {week}")
     except (requests.RequestException, ValueError) as e:
-        print(f"WARNING: Church site could not be fetched ({e}); using verified lesson metadata.", file=sys.stderr)
+        print(f"WARNING: Church site could not be fetched ({e}); checking saved lesson artwork.", file=sys.stderr)
         payload = fallback_week(year, week, monday, source_url)
     # Never commit a wrong or blank lesson if the official website rejects bots.
 
