@@ -1,26 +1,72 @@
 #!/usr/bin/env python3
 import json
+from html import escape
 import re
 import sys
 import os
-from datetime import date, datetime, timezone
-from urllib.parse import urljoin
+from datetime import date, datetime, timezone, timedelta
+from urllib.parse import urljoin, quote
 
 import requests
 from bs4 import BeautifulSoup
 
 BASE = "https://www.churchofjesuschrist.org"
-MANUAL_PATH = "/study/manual/come-follow-me-for-home-and-church-old-testament-2026/{week:02d}?lang=eng"
+MANUAL_PATHS = {
+    2026: "/study/manual/come-follow-me-for-home-and-church-old-testament-2026/{week:02d}?lang=eng",
+    2027: "/study/manual/come-follow-me-for-home-and-church-new-testament-2027/{week:02d}?lang=eng",
+}
+FALLBACK_JSON = "data/cfm_fallback_lessons.json"
 OUT_JSON = "data/come_follow_me_this_week.json"
 
 
-def iso_week_number(d: date) -> int:
-    """
-    ISO week can be 1..53. Your manual appears to be 1..52.
-    Clamp to 52 so week 53 doesn't break the URL.
-    """
-    wk = d.isocalendar().week
-    return min(int(wk), 52)
+def lesson_for_date(today: date) -> tuple[int, int, date]:
+    """Use Monday's assigned lesson. The 2027 manual begins Dec 28, 2026."""
+    monday = today - timedelta(days=today.weekday())
+    first_2027 = date(2026, 12, 28)
+    last_2027 = date(2027, 12, 20)
+    if first_2027 <= monday <= last_2027:
+        return 2027, 1 + (monday - first_2027).days // 7, monday
+    if monday.year == 2026:
+        return 2026, monday.isocalendar().week, monday
+    raise ValueError(f"No verified Come, Follow Me manual configured for {monday}")
+
+
+def fallback_image(year: int, title: str) -> str:
+    """Labelled non-lesson-specific graphic when the original image is blocked."""
+    safe = escape(title)
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675">'
+           f'<rect width="1200" height="675" fill="#164e63"/>'
+           f'<rect x="56" y="56" width="1088" height="563" rx="24" '
+           f'fill="#0c3849" stroke="#d5b982" stroke-width="3"/>'
+           f'<text x="600" y="245" text-anchor="middle" fill="#e9d5a9" '
+           f'font-size="46" font-family="Arial,sans-serif">COME, FOLLOW ME</text>'
+           f'<text x="600" y="345" text-anchor="middle" fill="white" '
+           f'font-size="28" font-family="Arial,sans-serif">{year} Study Guide</text>'
+           f'<text x="600" y="435" text-anchor="middle" fill="white" '
+           f'font-size="22" font-family="Arial,sans-serif">Open this week’s lesson</text>'
+           f'</svg>')
+    return "data:image/svg+xml;charset=utf-8," + quote(svg)
+
+
+def fallback_week(year: int, week: int, monday: date, source_url: str) -> dict:
+    with open(FALLBACK_JSON, encoding="utf-8") as f:
+        entries = json.load(f)
+    lesson = entries.get(str(year), {}).get(str(week))
+    if lesson is None:
+        raise RuntimeError(f"No verified fallback lesson for {year} week {week}")
+    sunday = monday + timedelta(days=6)
+    if monday.month == sunday.month:
+        span = f"{monday.strftime('%B')} {monday.day}–{sunday.day}"
+    else:
+        span = f"{monday.strftime('%B')} {monday.day}–{sunday.strftime('%B')} {sunday.day}"
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "week_number": week,
+        "source_url": source_url,
+        "image_url": fallback_image(year, lesson["title"]),
+        "small_heading": f'{span}: “{lesson["title"]}”',
+        "big_heading": lesson["scriptures"],
+    }
 
 
 def absolute_url(u: str) -> str:
@@ -194,8 +240,8 @@ def pick_top_image(soup: BeautifulSoup) -> str:
     return ""
 
 
-def scrape_week(week: int) -> dict:
-    url = BASE + MANUAL_PATH.format(week=week)
+def scrape_week(year: int, week: int) -> dict:
+    url = BASE + MANUAL_PATHS[year].format(week=week)
 
     r = requests.get(
         url,
@@ -221,6 +267,8 @@ def scrape_week(week: int) -> dict:
 
     # Updated: choose the highest-up meaningful image on the page
     image_url = pick_top_image(soup)
+    if not small_heading or not big_heading:
+        raise ValueError(f"Lesson headings missing from {url}; page markup may have changed")
 
     return {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -233,14 +281,19 @@ def scrape_week(week: int) -> dict:
 
 
 def main():
-    today = date.today()
-    week = iso_week_number(today)
+    # GitHub runners use UTC; Denver local date avoids week switching early.
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("America/Denver")).date()
+    year, week, monday = lesson_for_date(today)
+    source_url = BASE + MANUAL_PATHS[year].format(week=week)
 
     try:
-        payload = scrape_week(week)
-    except Exception as e:
-        print(f"ERROR scraping week {week}: {e}", file=sys.stderr)
-        raise
+        payload = scrape_week(year, week)
+        print(f"Live lesson fetched successfully: {year} week {week}")
+    except (requests.RequestException, ValueError) as e:
+        print(f"WARNING: Church site could not be fetched ({e}); using verified lesson metadata.", file=sys.stderr)
+        payload = fallback_week(year, week, monday, source_url)
+    # Never commit a wrong or blank lesson if the official website rejects bots.
 
     os.makedirs(os.path.dirname(OUT_JSON), exist_ok=True)
 
