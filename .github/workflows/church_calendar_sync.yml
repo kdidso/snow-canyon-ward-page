@@ -19,18 +19,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install Chrome
+      - name: Check Chrome installation
         run: |
-          sudo apt-get update
-          sudo apt-get install -y wget unzip curl gnupg
-          wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-          sudo dpkg -i google-chrome-stable_current_amd64.deb || sudo apt-get -f install -y
-          CHROME_VERSION=$(google-chrome --version | awk '{print $3}')
-          DRIVER_URL="https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chromedriver-linux64.zip"
-          wget -O chromedriver.zip "$DRIVER_URL"
-          unzip chromedriver.zip
-          sudo mv chromedriver-linux64/chromedriver /usr/local/bin/chromedriver
-          sudo chmod +x /usr/local/bin/chromedriver
+          google-chrome --version
+          # Selenium Manager automatically resolves and downloads a compatible ChromeDriver.
+          # Do not construct a ChromeDriver URL from the locally installed Chrome version.
 
       - name: Install Python dependencies
         run: |
